@@ -103,3 +103,13 @@ This first release serves latest prices. Historical series and backfills are a s
 The `deploy/` directory contains a systemd unit and an Nginx configuration. Install Node.js 22 or newer at `/usr/bin/node`, and place `src/` and `public/` in `/opt/btc-exchange-rates`. Run the systemd unit as the `btc-exchange-rates` system user. It binds to loopback port `8080` and reads optional provider settings from `/etc/btc-exchange-rates.env`. The unit saves the Frankfurter reference data under `/var/lib/btc-exchange-rates`. The saved reference is tied to the configured Frankfurter URL and retains the original publication dates.
 
 Set the VM’s public DNS name in `deploy/nginx.conf` and obtain its TLS certificate before enabling the site. The HTTP listener serves ACME challenges from `/var/www/letsencrypt` and redirects other requests to HTTPS. Configure the certificate renewer to reload Nginx after renewal. Include the file from Nginx’s `http` context, for example through `/etc/nginx/conf.d/`. Create `/var/cache/nginx/btc-exchange-rates` with write permission for the Nginx worker. Ubuntu's default `/etc/nginx/nginx.conf` allows 768 connections per worker, too few for a public endpoint. Set `worker_rlimit_nofile 8192;` in its main context and `worker_connections 4096;` in its `events` block. Then validate with `nginx -t`. Nginx limits public requests and connections per IP and caches `/v1/prices` using the origin’s freshness limit. `X-Cache-Status` reports the Nginx cache result. The origin stays on loopback.
+
+### Tor onion service
+
+On a dedicated Ubuntu VM, install the `tor` package, copy `deploy/torrc` to `/etc/tor/btc-exchange-rates.torrc`, and add `%include /etc/tor/btc-exchange-rates.torrc` to `/etc/tor/torrc`. Enable `tor.service` at boot and reload `tor@default.service`. Tor forwards onion port 80 to Nginx on loopback port 8081. Onion requests share the HTTPS price cache, and Nginx applies its request and connection limits per Tor circuit.
+
+Read the public hostname from `/var/lib/tor/btc-exchange-rates/hostname`. The keys in the same directory preserve the onion address across deployments. From a client running Tor, replace `<hostname>` with that hostname to check the feed.
+
+```sh
+curl --socks5-hostname 127.0.0.1:9050 'http://<hostname>/v1/prices'
+```
