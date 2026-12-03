@@ -62,9 +62,10 @@ Accept: application/json</code></pre>
                 <tr><th scope="row">base</th><td>Always <code>BTC</code>.</td></tr>
                 <tr><th scope="row">generatedAt</th><td>When the service built the snapshot, in UTC.</td></tr>
                 <tr><th scope="row">coverage</th><td><code>complete</code> when the fiat catalog contains all previously seen currencies and every known rate has a price. Otherwise <code>partial</code>.</td></tr>
-                <tr><th scope="row">rates</th><td>Prices keyed by quote currency. Each entry includes <code>source</code>, <code>status</code>, and <code>asOf</code>. FX-derived entries also include <code>fxDate</code>.</td></tr>
+                <tr><th scope="row">rates</th><td>Prices keyed by quote currency. Each entry includes <code>source</code>, <code>status</code>, <code>asOf</code>, and <code>legs</code>. FX-derived entries also include <code>fxDate</code>.</td></tr>
                 <tr><th scope="row">price</th><td>Fiat units per BTC. For USD, <code>62500</code> means $62,500 per BTC.</td></tr>
                 <tr><th scope="row">satsPerUnit</th><td>Sats per one fiat unit, calculated as <code>100000000 / price</code>. A USD price of $62,500 per BTC gives 1,600 sats per dollar.</td></tr>
+                <tr><th scope="row">legs</th><td>The market rates multiplied, in order, to make the price. A direct quote such as <code>BTC/CAD</code> has one leg. An FX conversion has <code>BTC/USD</code> then <code>USD/JPY</code>. A local exchange quote has, for example, <code>BTC/USDT</code> then <code>USDT/INR</code>. Each leg gives its <code>pair</code>, <code>rate</code>, <code>source</code>, and <code>asOf</code>, or <code>date</code> for an FX rate.</td></tr>
                 <tr><th scope="row">exchangePair</th><td><code>true</code> for a configured Bull Bitcoin exchange pair. The flag stays true during fallback and while the price is unavailable.</td></tr>
               </tbody>
             </table>
@@ -75,21 +76,21 @@ Accept: application/json</code></pre>
         <section id="sources">
           <h2>How prices are selected</h2>
           <dl class="rules">
-            <div><dt>Bull Bitcoin pairs</dt><dd>Configured pairs prefer API-Pricer’s index price. When the service needs a public fallback for a pair, wallet displays use Kraken BTC/USD or Bitfinex BTC/USD with fiat conversion where required. API-Pricer still supplies exchange buy and sell quotes.</dd></div>
-            <div><dt>Other fiat pairs</dt><dd>The service multiplies BTC/USD by the USD-to-fiat rate. It tries Kraken, the Bull Bitcoin BTC/USD index, then Bitfinex. The FX conversion uses Frankfurter first and checks Currency API against a recent Frankfurter reference before using it as backup.</dd></div>
+            <div><dt>Bull Bitcoin pairs</dt><dd>Configured pairs use API-Pricer’s index price while it is under two minutes old. After that they use the newer of that price and the public price. API-Pricer still supplies exchange buy and sell quotes.</dd></div>
+            <div><dt>Other fiat pairs</dt><dd>ARS, COP, and MXN use Bitso’s BTC/USDT and USDT/fiat order books. BRL uses Ripio Trade’s BTC/USDC and USDC/BRL books, and INR uses WazirX’s BTC/USDT and USDT/INR books. When one of these exchange prices goes stale, the currency falls back to BTC/USD times the FX rate. Other currencies multiply BTC/USD by the USD-to-fiat rate. It tries Kraken, the Bull Bitcoin BTC/USD index, then Bitfinex. The FX conversion uses Frankfurter first and checks Currency API against a recent Frankfurter reference before using it as backup.</dd></div>
             <div><dt>Market observations</dt><dd>The service keeps the latest Aquanow and Coinbase observations for BTC/USD, BTC/CAD, and BTC/EUR in memory for internal use.</dd></div>
           </dl>
-          <p>A source such as <code>kraken+frankfurter</code> identifies both inputs. <code>asOf</code> timestamps the BTC price and <code>fxDate</code> identifies the date of the fiat rate.</p>
+          <p>A source such as <code>kraken+frankfurter</code> identifies both inputs. <code>asOf</code> timestamps the BTC price and <code>fxDate</code> identifies the date of the fiat rate. <code>legs</code> gives each input rate and where it came from.</p>
         </section>
 
         <section id="caching">
           <h2>Freshness and caching</h2>
-          <p>Market prices refresh once a minute. Fiat rates refresh hourly. If no fresh source is available, the service can use the latest unexpired cached quote.</p>
+          <p>Market prices refresh every 30 seconds. Fiat rates refresh hourly. If no fresh source is available, the service can use the latest unexpired cached quote.</p>
           <p>Saved FX references survive a service restart and keep their original publication dates. If the service starts without a recent FX reference, it can return direct prices while FX-derived entries are unavailable.</p>
           <ul>
             <li>BTC quotes become <code>stale</code> at 2 minutes and <code>unavailable</code> at 15 minutes.</li>
             <li>FX rates become <code>stale</code> at 4 days and <code>unavailable</code> at 7 days from the published UTC date.</li>
-            <li>An unavailable rate has <code>price</code> and <code>satsPerUnit</code> set to <code>null</code>. Use <code>status</code> to tell when a displayed value is stale.</li>
+            <li>An unavailable rate has <code>price</code>, <code>satsPerUnit</code>, <code>source</code>, <code>asOf</code>, and <code>legs</code> set to <code>null</code>. Use <code>status</code> to tell when a displayed value is stale.</li>
           </ul>
           <p>Responses support gzip. Send a previous <code>ETag</code> as <code>If-None-Match</code> to receive <code>304</code> when the snapshot is current. Shared caches can reuse successful responses for up to 15 seconds.</p>
         </section>

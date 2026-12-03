@@ -4,8 +4,12 @@ import { createPriceServer } from './http.js';
 import { createMarketObservations } from './observations.js';
 import { createProviders } from './providers.js';
 
-const MARKET_REFRESH_MS = 60_000;
+// Bull Bitcoin publishes a new index about once a minute. Polling every 30 seconds keeps its
+// quotes under the two-minute freshness limit between polls.
+const PRICE_REFRESH_MS = 30_000;
+const OBSERVATION_REFRESH_MS = 60_000;
 const FX_REFRESH_MS = 60 * 60_000;
+const RETRY_MS = 60_000;
 
 function endpoint(name, value) {
   let url;
@@ -20,14 +24,22 @@ function endpoint(name, value) {
   return url;
 }
 
+// An empty value disables the source.
+function optionalEndpoint(env, name, fallback) {
+  const value = env[name] ?? fallback;
+  return value ? endpoint(name, value).href : undefined;
+}
+
 function readConfig(env) {
   const port = Number(env.PORT ?? 8080);
   if (!Number.isInteger(port) || port < 0 || port > 65_535 || env.PORT === '') {
     throw new Error('PORT must be an integer from 0 to 65535');
   }
 
-  const bullUrl = env.BULL_PRICER_URL ?? 'https://api.bullbitcoin.com/public/price';
-  const bullPricerUrl = bullUrl ? endpoint('BULL_PRICER_URL', bullUrl).href : undefined;
+  const bullPricerUrl = optionalEndpoint(env, 'BULL_PRICER_URL', 'https://api.bullbitcoin.com/public/price');
+  const bitsoUrl = optionalEndpoint(env, 'BITSO_URL', 'https://api.bitso.com/v3/ticker/');
+  const ripioUrl = optionalEndpoint(env, 'RIPIO_URL', 'https://api.ripiotrade.co/v4/public/tickers');
+  const wazirxUrl = optionalEndpoint(env, 'WAZIRX_URL', 'https://api.wazirx.com/sapi/v1/tickers/24hr');
   const bullCurrencies = env.BULL_FIAT_CURRENCIES?.trim() ? env.BULL_FIAT_CURRENCIES.split(',').map((code) => code.trim().toUpperCase()) : [];
   if (bullCurrencies.some((code) => !/^[A-Z]{3}(?:_[A-Z]{2})?$/.test(code) || code === 'BTC')) {
     throw new Error('BULL_FIAT_CURRENCIES must be a comma-separated list of BTC/fiat quote currencies');
@@ -48,7 +60,7 @@ function readConfig(env) {
   const coinbaseSpotUrl = 'https://api.coinbase.com/v2/prices/';
   return {
     host: env.HOST || '127.0.0.1', port, krakenUrl, bitfinexUrl, frankfurterUrl, fxBackupUrls,
-    bullPricerUrl, bullCurrencies, aquanowUrl, coinbaseExchangeUrl, coinbaseSpotUrl,
+    bullPricerUrl, bullCurrencies, bitsoUrl, ripioUrl, wazirxUrl, aquanowUrl, coinbaseExchangeUrl, coinbaseSpotUrl,
     fxStateFile: env.FX_STATE_FILE?.trim(),
   };
 }
@@ -63,7 +75,7 @@ function scheduleRefresh(source, refresh, interval, publish) {
       await refresh();
     } catch (error) {
       console.warn(`${source} refresh failed: ${error.message}`);
-      delay = MARKET_REFRESH_MS;
+      delay = Math.min(interval, RETRY_MS);
     } finally {
       if (!stopped) {
         publish?.();
@@ -99,15 +111,16 @@ async function refreshPrimaryFx() {
 
 server.listen(config.port, config.host, () => {
   const refresherStops = [
-    scheduleRefresh('Kraken', feed.refreshKraken, MARKET_REFRESH_MS, publish),
-    scheduleRefresh('Bitfinex', feed.refreshBitfinex, MARKET_REFRESH_MS, publish),
+    scheduleRefresh('Kraken', feed.refreshKraken, PRICE_REFRESH_MS, publish),
+    scheduleRefresh('Bitfinex', feed.refreshBitfinex, PRICE_REFRESH_MS, publish),
     scheduleRefresh('Frankfurter', refreshPrimaryFx, FX_REFRESH_MS, publish),
     scheduleRefresh('Currency API', feed.refreshForexBackup, FX_REFRESH_MS, publish),
-    scheduleRefresh('Aquanow', () => observations.refresh('aquanow'), MARKET_REFRESH_MS),
-    scheduleRefresh('Coinbase', () => observations.refresh('coinbase'), MARKET_REFRESH_MS),
+    scheduleRefresh('Aquanow', () => observations.refresh('aquanow'), OBSERVATION_REFRESH_MS),
+    scheduleRefresh('Coinbase', () => observations.refresh('coinbase'), OBSERVATION_REFRESH_MS),
   ];
-  if (config.bullPricerUrl) {
-    refresherStops.push(scheduleRefresh('Bull Bitcoin', feed.refreshBull, MARKET_REFRESH_MS, publish));
+  const optional = { Bitso: feed.refreshBitso, Ripio: feed.refreshRipio, WazirX: feed.refreshWazirx, 'Bull Bitcoin': feed.refreshBull };
+  for (const [source, refresh] of Object.entries(optional)) {
+    if (refresh) refresherStops.push(scheduleRefresh(source, refresh, PRICE_REFRESH_MS, publish));
   }
 
   function shutdown() {

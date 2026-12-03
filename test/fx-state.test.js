@@ -60,6 +60,25 @@ test('a saved Frankfurter baseline validates backup quotes after a restart and e
   assert.equal(expired.USD.price, 60_000);
 });
 
+test('a currency dropped from the catalog is also dropped from the saved state', async (t) => {
+  const { file } = await statePath(t);
+  let now = START;
+  let catalog = new Map([['JPY', quote(160, '2026-12-01')], ['CAD', quote(1.4, '2026-12-01')]]);
+  const feed = createPriceFeed({
+    kraken: async () => ({ price: 60_000, asOf: now }),
+    forex: async () => ({ codes: new Set(['USD', ...catalog.keys()]), quotes: catalog }),
+  }, [], { clock: () => now });
+  await feed.refreshForex();
+
+  now = Date.parse('2026-12-08T12:00:00Z');
+  catalog = new Map([['CAD', quote(1.4, '2026-12-08')]]);
+  await writePrimaryFx(file, PROVIDER, await feed.refreshForex());
+  const saved = await readPrimaryFx(file, PROVIDER, now);
+  assert.deepEqual([...saved.codes].sort(), ['CAD', 'USD']);
+  assert.deepEqual([...saved.quotes.keys()], ['CAD']);
+  assert.equal(saved.catalogComplete, true);
+});
+
 test('a mismatched provider or malformed state cannot become an FX baseline', async (t) => {
   const { file } = await statePath(t);
   const state = { codes: new Set(['USD', 'JPY']), quotes: new Map([['JPY', quote(160, '2026-12-01')]]), catalogComplete: true };

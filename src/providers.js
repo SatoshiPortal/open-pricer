@@ -3,6 +3,8 @@ import { FX_FRESH_MS, FX_MAX_AGE_MS, fxPublishedAt } from './freshness.js';
 const TIMEOUT_MS = 8_000;
 const CLOCK_SKEW_MS = 60_000;
 const MAX_JSON_BYTES = 1024 * 1024;
+// Currencies priced from Bitso's USDT books.
+const BITSO_CURRENCIES = ['ARS', 'COP', 'MXN'];
 
 export const isPositiveNumber = (value) => Number.isFinite(value) && value > 0;
 
@@ -74,12 +76,11 @@ function parseForex(currencies, rates, now) {
   const quotes = new Map();
   for (const row of rates) {
     if (row?.base !== 'USD' || typeof row.quote !== 'string' || !/^[A-Z]{3}$/.test(row.quote) || !isPositiveNumber(row.rate)) continue;
-    const date = row.date;
-    const publishedAt = fxPublishedAt(date, now);
+    const publishedAt = fxPublishedAt(row.date, now);
     if (publishedAt === undefined) continue;
     const previous = quotes.get(row.quote);
     if (!previous || publishedAt >= previous.publishedAt) {
-      quotes.set(row.quote, { rate: row.rate, date, publishedAt });
+      quotes.set(row.quote, { rate: row.rate, date: row.date, publishedAt });
     }
   }
   if (![...quotes.keys()].some((code) => codes.has(code))) throw new Error('No usable USD-to-fiat rates');
@@ -101,6 +102,41 @@ function parseCurrencyApi(body, now) {
   }
   if (quotes.size === 0) throw new Error('No usable Currency API rates');
   return { quotes, publishedAt };
+}
+
+function bookQuote(bid, ask, asOf, book, now) {
+  if (!Number.isFinite(asOf) || asOf <= 0 || asOf > now + CLOCK_SKEW_MS) throw new Error(`Invalid ${book} ticker`);
+  return { price: spotMidpoint(decimalPrice(bid), decimalPrice(ask), book), asOf };
+}
+
+// A BTC/stablecoin midpoint times a stablecoin/fiat midpoint, as of the older book.
+function crossQuote(btc, fiat, stablecoin, code) {
+  return {
+    price: Number((btc.price * fiat.price).toPrecision(15)),
+    asOf: Math.min(btc.asOf, fiat.asOf),
+    legs: [{ pair: `BTC/${stablecoin}`, ...btc }, { pair: `${stablecoin}/${code}`, ...fiat }],
+  };
+}
+
+// Bitso's created_at is when it generated the ticker.
+function parseBitsoTicker(body, book, now) {
+  const ticker = body?.payload;
+  const asOf = Date.parse(ticker?.created_at);
+  if (body?.success !== true || ticker?.book !== book) throw new Error(`Invalid Bitso ${book} ticker`);
+  return bookQuote(ticker.bid, ticker.ask, asOf, book, now);
+}
+
+function parseRipioTicker(rows, pair, asOf, now) {
+  const ticker = rows.find((row) => row?.pair === pair);
+  if (ticker?.is_frozen !== false) throw new Error(`Invalid Ripio ${pair} ticker`);
+  return bookQuote(ticker.bid, ticker.ask, asOf, pair, now);
+}
+
+// WazirX's at is when it generated the ticker.
+function parseWazirxTicker(rows, symbol, now) {
+  const ticker = rows.find((row) => row?.symbol === symbol);
+  if (!ticker || !Number.isSafeInteger(ticker.at)) throw new Error(`Invalid WazirX ${symbol} ticker`);
+  return bookQuote(ticker.bidPrice, ticker.askPrice, ticker.at, symbol, now);
 }
 
 function parseBullRates(body, currencies, now) {
@@ -130,8 +166,8 @@ function parseBullRates(body, currencies, now) {
 
 export function createProviders(config, clock = Date.now) {
   const {
-    krakenUrl, bitfinexUrl, frankfurterUrl, fxBackupUrls = [], bullPricerUrl, bullCurrencies,
-    aquanowUrl, coinbaseExchangeUrl, coinbaseSpotUrl,
+    krakenUrl, bitfinexUrl, frankfurterUrl, fxBackupUrls = [], bullPricerUrl, bullCurrencies, bitsoUrl,
+    ripioUrl, wazirxUrl, aquanowUrl, coinbaseExchangeUrl, coinbaseSpotUrl,
   } = config;
   const krakenTicker = new URL(krakenUrl);
   krakenTicker.searchParams.set('pair', 'XBTUSD');
@@ -208,6 +244,40 @@ export function createProviders(config, clock = Date.now) {
         }
         if (newest && clock() - newest.publishedAt < FX_MAX_AGE_MS) return newest.quotes;
         throw newest ? new Error('Currency API rates have expired') : lastError;
+      },
+    }),
+    ...(bitsoUrl && {
+      // BTC/USDT × USDT/fiat midpoints.
+      async bitso() {
+        const books = ['btc_usdt', ...BITSO_CURRENCIES.map((code) => `usdt_${code.toLowerCase()}`)];
+        const [btc, ...fiat] = await Promise.all(books.map(async (book) => {
+          const url = new URL(bitsoUrl);
+          url.searchParams.set('book', book);
+          return parseBitsoTicker(await getJson(url), book, clock());
+        }));
+        return new Map(BITSO_CURRENCIES.map((code, index) => [code, crossQuote(btc, fiat[index], 'USDT', code)]));
+      },
+    }),
+    ...(ripioUrl && {
+      // BTC/USDC × USDC/BRL midpoints from one response. A book's own date only moves when its top changes,
+      // which took over two minutes on a busy day, so the response time dates the quote.
+      async ripio() {
+        const { body, headers } = await requestJson(ripioUrl);
+        if (!Array.isArray(body?.data)) throw new Error('Invalid Ripio tickers response');
+        const now = clock();
+        const asOf = tickerAsOf(headers, now);
+        const [btc, fiat] = ['BTC_USDC', 'USDC_BRL'].map((pair) => parseRipioTicker(body.data, pair, asOf, now));
+        return new Map([['BRL', crossQuote(btc, fiat, 'USDC', 'BRL')]]);
+      },
+    }),
+    ...(wazirxUrl && {
+      // BTC/USDT × USDT/INR midpoints from one response. WazirX allows one ticker request a second.
+      async wazirx() {
+        const rows = await getJson(wazirxUrl);
+        if (!Array.isArray(rows)) throw new Error('Invalid WazirX tickers response');
+        const now = clock();
+        const [btc, fiat] = ['btcusdt', 'usdtinr'].map((symbol) => parseWazirxTicker(rows, symbol, now));
+        return new Map([['INR', crossQuote(btc, fiat, 'USDT', 'INR')]]);
       },
     }),
     ...(bullPricerUrl && {

@@ -103,10 +103,21 @@ test('one cached snapshot supplies all fiat prices and prefers Bull index rates 
   assert.equal(base, 'BTC');
   assert.equal(coverage, 'complete');
   assert.deepEqual(Object.keys(rates), ['CAD', 'JPY', 'USD']);
-  assert.deepEqual(rates.CAD, { price: 69003.5, satsPerUnit: 100_000_000 / 69003.5, source: 'bullbitcoin', status: 'fresh', asOf: new Date(START).toISOString(), exchangePair: true });
+  const asOf = new Date(START).toISOString();
+  assert.deepEqual(rates.CAD, {
+    price: 69003.5, satsPerUnit: 100_000_000 / 69003.5, source: 'bullbitcoin', status: 'fresh', asOf,
+    legs: [{ pair: 'BTC/CAD', rate: 69003.5, source: 'bullbitcoin', asOf }], exchangePair: true,
+  });
   assert.equal(rates.USD.price, 51001.23);
   assert.equal(rates.USD.satsPerUnit, 100_000_000 / 51001.23);
-  assert.deepEqual(rates.JPY, { price: 7_500_000, satsPerUnit: 100_000_000 / 7_500_000, source: 'kraken+frankfurter', status: 'fresh', asOf: new Date(START).toISOString(), fxDate: '2026-12-01', exchangePair: false });
+  assert.deepEqual(rates.JPY, {
+    price: 7_500_000, satsPerUnit: 100_000_000 / 7_500_000, source: 'kraken+frankfurter', status: 'fresh', asOf,
+    legs: [
+      { pair: 'BTC/USD', rate: 50_000, source: 'kraken', asOf },
+      { pair: 'USD/JPY', rate: 150, source: 'frankfurter', date: '2026-12-01' },
+    ],
+    fxDate: '2026-12-01', exchangePair: false,
+  });
   assert.deepEqual(calls.find((request) => request.url === '/pricer'), {
     url: '/pricer', method: 'POST', body: { jsonrpc: '2.0', id: 1, method: 'listRates', params: {} },
   });
@@ -117,7 +128,7 @@ test('one cached snapshot supplies all fiat prices and prefers Bull index rates 
 test('a missing Bull pair uses the public price when its cached quote ages out', async (t) => {
   const { pricesUrl, upstream, advance, refresh, snapshot } = await setup(t, ['CAD', 'EUR']);
   await refresh('refreshKraken', 'refreshForex', 'refreshBull');
-  assert.deepEqual(snapshot().rates.EUR, { price: null, satsPerUnit: null, source: 'bullbitcoin', status: 'unavailable', asOf: null, exchangePair: true });
+  assert.deepEqual(snapshot().rates.EUR, { price: null, satsPerUnit: null, source: null, status: 'unavailable', asOf: null, legs: null, exchangePair: true });
 
   upstream.bull.result.elements = [];
   advance(2 * MINUTE);
@@ -136,7 +147,7 @@ test('a missing Bull pair uses the public price when its cached quote ages out',
 });
 
 test('configured wallet prices switch to public rates when Bull is unreachable and recover with it', async (t) => {
-  const { pricesUrl, upstream, refresh } = await setup(t, ['CAD', 'USD', 'USD_US'], true);
+  const { pricesUrl, upstream, refresh, advance } = await setup(t, ['CAD', 'USD', 'USD_US'], true);
   const bull = upstream.bull;
   bull.result.elements.push({
     ...bull.result.elements[0], fromCurrency: 'USD_US', priceCurrency: 'USD_US',
@@ -161,6 +172,10 @@ test('configured wallet prices switch to public rates when Bull is unreachable a
 
   upstream.bull = null;
   await assert.rejects(refresh('refreshBull'), /HTTP 503/);
+  assert.equal((await getRates()).CAD.source, 'bullbitcoin');
+
+  advance(2 * MINUTE);
+  await refresh('refreshKraken', 'refreshBitfinex');
   const kraken = await getRates();
   assert.equal(kraken.CAD.source, 'kraken+frankfurter');
   assert.equal(kraken.USD_US.source, 'kraken');
@@ -235,9 +250,9 @@ test('responses reuse the same snapshot across encodings and support cache reval
   assert.equal(unchanged.headers.get('etag'), etag);
   assert.equal(await unchanged.text(), '');
 
-  const unsupported = await fetch(pricesUrl, { headers: { 'Accept-Encoding': 'br, *;q=0' } });
-  assert.equal(unsupported.status, 406);
-  await unsupported.text();
+  const brotli = await fetch(pricesUrl, { headers: { 'Accept-Encoding': 'br' } });
+  assert.equal(brotli.headers.get('content-encoding'), null);
+  assert.equal(await brotli.text(), plainBody);
 });
 
 test('a cached response expires by the next price-age transition even during a provider outage', async (t) => {
@@ -339,13 +354,9 @@ test('a first boot uses the backup BTC price and withholds FX without a baseline
   assert.equal(response.status, 200);
   const { rates, coverage } = await response.json();
   assert.equal(coverage, 'partial');
+  assert.deepEqual(Object.keys(rates), ['USD']);
   assert.equal(rates.USD.source, 'bitfinex');
   assert.equal(rates.USD.price, 52_001);
-  assert.equal(rates.JPY.status, 'unavailable');
-  assert.equal(rates.JPY.satsPerUnit, null);
-  assert.equal(rates.ETH, undefined);
-  assert.equal(rates.XAU, undefined);
-  assert.equal(rates.CMD.status, 'unavailable');
   assert.ok(calls.some((request) => request.url === '/fx-backup-mirror'));
 });
 
@@ -360,9 +371,7 @@ test('FX failover keeps validated rates and blocks known incompatible denominati
   upstream.fxBackup.usd.jpy = 16000;
 
   await refresh('refreshKraken', 'refreshForexBackup');
-  assert.equal(snapshot().rates.SYP.price, null);
-  assert.equal(snapshot().rates.KPW.price, null);
-  assert.equal(snapshot().rates.JPY.price, null);
+  assert.deepEqual(Object.keys(snapshot().rates), ['USD']);
 
   await refresh('refreshForex');
   upstream.fx = null;
@@ -404,6 +413,19 @@ test('a shortened FX catalog keeps previously observed currencies visible', asyn
   upstream.catalog = initialCatalog;
   await refresh('refreshForex');
   assert.equal(snapshot().coverage, 'complete');
+});
+
+test('a currency removed from the FX catalog is dropped once its last rate expires', async (t) => {
+  const { upstream, advance, refresh, snapshot } = await setup(t);
+  await refresh('refreshKraken', 'refreshForex');
+  upstream.catalog = upstream.catalog.filter(({ iso_code }) => iso_code !== 'JPY');
+  upstream.fx = upstream.fx.filter(({ quote }) => quote !== 'JPY');
+  advance(7 * DAY);
+  for (const row of upstream.fx) row.date = '2026-12-08';
+  await refresh('refreshKraken', 'refreshForex');
+  const { coverage, rates } = snapshot();
+  assert.equal(coverage, 'complete');
+  assert.deepEqual(Object.keys(rates), ['CAD', 'USD']);
 });
 
 test('cached HTTP tickers do not reset the underlying quote age', async (t) => {
@@ -509,4 +531,65 @@ test('Aquanow and Coinbase keep their last observations for each pair outside wa
   assert.deepEqual(refreshed.aquanow['BTC-CAD'], observed.aquanow['BTC-CAD']);
   assert.deepEqual(refreshed.aquanow['BTC-EUR'], observed.aquanow['BTC-EUR']);
   assert.equal((await fetch(pricesUrl, { headers: { 'If-None-Match': etag } })).status, 304);
+});
+
+test('Bitso prices local fiat from its BTC/USDT and USDT/fiat midpoints', async (t) => {
+  const created = new Date(START).toISOString().replace('Z', '+00:00');
+  const books = {
+    btc_usdt: { bid: '53354', ask: '53402' },
+    usdt_ars: { bid: '1745.8', ask: '1745.81' },
+    usdt_cop: { bid: '3509.3', ask: '3513.5' },
+    usdt_mxn: { bid: '19.686', ask: '19.69' },
+  };
+  const url = await listen(t, createServer((request, response) => {
+    const book = new URL(request.url, 'http://x').searchParams.get('book');
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify({ success: true, payload: { book, created_at: created, ...books[book] } }));
+  }));
+  const providers = createProviders({ krakenUrl: url, frankfurterUrl: url, bullCurrencies: [], bitsoUrl: `${url}/v3/ticker/` }, () => START);
+  const quotes = await providers.bitso();
+  assert.deepEqual(quotes.get('ARS'), {
+    price: Number((53_378 * 1745.805).toPrecision(15)),
+    asOf: START,
+    legs: [{ pair: 'BTC/USDT', price: 53_378, asOf: START }, { pair: 'USDT/ARS', price: 1745.805, asOf: START }],
+  });
+  assert.equal(quotes.get('COP').price, Number((53_378 * 3511.4).toPrecision(15)));
+  assert.equal(quotes.get('MXN').price, Number((53_378 * 19.688).toPrecision(15)));
+
+  books.usdt_cop = { bid: '3513.5', ask: '3509.3' };
+  await assert.rejects(providers.bitso(), /Invalid usdt_cop ticker/);
+});
+
+test('Ripio prices BRL and WazirX prices INR from their stablecoin midpoints', async (t) => {
+  const ripio = [
+    { pair: 'BTC_USDC', bid: 52563.71, ask: 52850.3, date: new Date(START - 130_000).toISOString(), is_frozen: false },
+    { pair: 'USDC_BRL', bid: 5.649, ask: 5.663, date: new Date(START - 15_000).toISOString(), is_frozen: false },
+  ];
+  const wazirx = [
+    { symbol: 'btcusdt', bidPrice: '52617.0', askPrice: '52942.0', at: START - 1_000 },
+    { symbol: 'usdtinr', bidPrice: '102.35', askPrice: '103.6', at: START },
+  ];
+  const url = await listen(t, createServer((request, response) => {
+    response.writeHead(200, { 'Content-Type': 'application/json', Date: new Date(START - 3_000).toUTCString() });
+    response.end(JSON.stringify(request.url === '/ripio' ? { data: ripio, error_code: null, message: null } : wazirx));
+  }));
+  const providers = createProviders({
+    krakenUrl: url, frankfurterUrl: url, bullCurrencies: [], ripioUrl: `${url}/ripio`, wazirxUrl: `${url}/wazirx`,
+  }, () => START);
+
+  assert.deepEqual(await providers.ripio(), new Map([['BRL', {
+    price: Number((52_707.005 * 5.656).toPrecision(15)),
+    asOf: START - 3_000,
+    legs: [{ pair: 'BTC/USDC', price: 52_707.005, asOf: START - 3_000 }, { pair: 'USDC/BRL', price: 5.656, asOf: START - 3_000 }],
+  }]]));
+  assert.deepEqual(await providers.wazirx(), new Map([['INR', {
+    price: Number((52_779.5 * 102.975).toPrecision(15)),
+    asOf: START - 1_000,
+    legs: [{ pair: 'BTC/USDT', price: 52_779.5, asOf: START - 1_000 }, { pair: 'USDT/INR', price: 102.975, asOf: START }],
+  }]]));
+
+  ripio[1].is_frozen = true;
+  await assert.rejects(providers.ripio(), /Invalid Ripio USDC_BRL ticker/);
+  wazirx.pop();
+  await assert.rejects(providers.wazirx(), /Invalid WazirX usdtinr ticker/);
 });

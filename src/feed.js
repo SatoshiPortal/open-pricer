@@ -6,21 +6,8 @@ const BTC_AGREEMENT = 0.02;
 const BTC_COMPARISON_SKEW_MS = 60_000;
 const FX_BACKUP_TOLERANCE = 0.10;
 const SATS_PER_BTC = 100_000_000;
-
-// Reference fiat catalog for starting up while Frankfurter is unavailable.
-const BOOTSTRAP_FIAT_CODES = new Set((
-  'AED AFN ALL AMD ANG AOA ARS AUD AWG AZN BAM BBD BDT BHD BIF ' +
-  'BMD BND BOB BRL BSD BTN BWP BYN BZD CAD CDF CHF CLP CMD CNH ' +
-  'CNY COP CRC CUP CVE CZK DJF DKK DOP DZD EGP ERN ETB EUR FJD ' +
-  'FKP GBP GEL GGP GHS GIP GMD GNF GTQ GYD HKD HNL HTG HUF IDR ' +
-  'ILS IMP INR IQD IRR ISK JEP JMD JOD JPY KES KGS KHR KMF KPW ' +
-  'KRW KWD KYD KZT LAK LBP LKR LRD LSL LYD MAD MDL MGA MKD MMK ' +
-  'MNT MOP MRU MUR MVR MWK MXN MYR MZN NAD NGN NIO NOK NPR NZD ' +
-  'OMR PAB PEN PGK PHP PKR PLN PYG QAR RON RSD RUB RWF SAR SBD ' +
-  'SCR SDG SEK SGD SHP SLE SOS SRD SSP STN SVC SYP SZL THB TJS ' +
-  'TMT TND TOP TRY TTD TWD TZS UAH UGX USD UYU UZS VES VND VUV ' +
-  'WST XAF XCD XCG XDR XOF XPF YER ZAR ZMW ZWG'
-).split(' '));
+const USD_CODES = new Set(['USD', 'USD_US']);
+const UNAVAILABLE = { price: null, satsPerUnit: null, source: null, status: 'unavailable', asOf: null, legs: null };
 
 async function refresh(state, load, save) {
   try {
@@ -33,6 +20,7 @@ async function refresh(state, load, save) {
   }
 }
 
+// Keeps the newest quote per currency and remembers which quotes the latest refresh supplied.
 function saveQuotes(state, quotes, timestamp) {
   state.current = quotes;
   for (const [code, quote] of quotes) {
@@ -41,11 +29,7 @@ function saveQuotes(state, quotes, timestamp) {
   }
 }
 
-function spotCandidate(state) {
-  return { quote: state.quote, source: state.source, healthy: state.healthy && state.latest === state.quote };
-}
-
-function currencyCandidate(state, code) {
+function candidate(state, code) {
   const quote = state.quotes.get(code);
   return {
     quote,
@@ -68,24 +52,24 @@ function quotesAgree(a, b) {
 }
 
 function findSpotDivergence(candidates, now) {
-  const fresh = candidates.filter(({ quote, healthy }) => healthy && quote && now - quote.asOf < PRICE_FRESH_MS);
+  const fresh = candidates.filter(({ quote, healthy }) => healthy && now - quote.asOf < PRICE_FRESH_MS);
   if (fresh.length < 2) return { fresh };
   const prices = fresh.map(({ quote }) => quote.price);
-  const difference = spread(Math.min(...prices), Math.max(...prices));
   const times = fresh.map(({ quote }) => quote.asOf);
   const comparable = Math.max(...times) - Math.min(...times) <= BTC_COMPARISON_SKEW_MS;
-  const diverged = !withinTolerance(difference, BTC_DIVERGENCE);
-  if (!comparable || !diverged) return { fresh, diverged };
+  const diverged = !withinTolerance(spread(Math.min(...prices), Math.max(...prices)), BTC_DIVERGENCE);
+  if (!comparable || !diverged || fresh.length < 3) return { fresh, diverged };
 
-  const outlier = fresh.length === 3 ? fresh.find((candidate) => {
-    const [a, b] = fresh.filter((other) => other !== candidate);
+  const outlier = fresh.find((suspect) => {
+    const [a, b] = fresh.filter((other) => other !== suspect);
     return quotesAgree(a, b) &&
-      !withinTolerance(spread(candidate.quote.price, a.quote.price), BTC_DIVERGENCE) &&
-      !withinTolerance(spread(candidate.quote.price, b.quote.price), BTC_DIVERGENCE);
-  }) : undefined;
+      !withinTolerance(spread(suspect.quote.price, a.quote.price), BTC_DIVERGENCE) &&
+      !withinTolerance(spread(suspect.quote.price, b.quote.price), BTC_DIVERGENCE);
+  });
   return { fresh, diverged, outlier };
 }
 
+// Prefers a fresh quote that the source's latest refresh supplied, then the newest unexpired one.
 function selectQuote(candidates, statusAt, timestamp, freshFor, retainFor) {
   let cached;
   for (const { quote, source, healthy } of candidates) {
@@ -93,55 +77,63 @@ function selectQuote(candidates, statusAt, timestamp, freshFor, retainFor) {
     const status = statusAt(quote[timestamp], freshFor, retainFor);
     if (status === 'unavailable') continue;
 
-    const candidate = { quote, source, status };
-    if (healthy && status === 'fresh') return candidate;
-    if (!cached || quote[timestamp] > cached.quote[timestamp]) cached = candidate;
+    const selected = { quote, source, status };
+    if (healthy && status === 'fresh') return selected;
+    if (!cached || quote[timestamp] > cached.quote[timestamp]) cached = selected;
   }
   return cached;
 }
 
-function rate(price, source, status, asOf) {
+// A leg is one market rate the price multiplies in. A direct quote has a single leg.
+function leg(pair, rate, source, asOf) {
+  return { pair, rate, source, asOf: new Date(asOf).toISOString() };
+}
+
+function rate(price, source, status, asOf, legs) {
   const satsPerUnit = SATS_PER_BTC / price;
-  if (status === 'unavailable' || !isPositiveNumber(price) || !isPositiveNumber(satsPerUnit)) {
-    return { price: null, satsPerUnit: null, source, status: 'unavailable', asOf: null };
-  }
-  return { price, satsPerUnit, source, status, asOf: new Date(asOf).toISOString() };
+  if (status === 'unavailable' || !isPositiveNumber(price) || !isPositiveNumber(satsPerUnit)) return UNAVAILABLE;
+  return { price, satsPerUnit, source, status, asOf: new Date(asOf).toISOString(), legs };
 }
 
 function marketRate(code, btc, fx) {
-  const btcSource = btc?.source ?? 'kraken';
-  if (code === 'USD') return rate(btc?.quote.price, btcSource, btc?.status ?? 'unavailable', btc?.quote.asOf);
+  if (!btc) return UNAVAILABLE;
+  const btcUsd = leg('BTC/USD', btc.quote.price, btc.source, btc.quote.asOf);
+  if (USD_CODES.has(code)) return rate(btc.quote.price, btc.source, btc.status, btc.quote.asOf, [btcUsd]);
+  if (!fx) return UNAVAILABLE;
 
-  const source = btcSource + '+' + (fx?.source ?? 'frankfurter');
-  const price = Number((btc?.quote.price * fx?.quote.rate).toPrecision(15));
-  if (!btc || !fx || !isPositiveNumber(price)) {
-    return { ...rate(null, source, 'unavailable'), fxDate: null };
-  }
+  const price = Number((btc.quote.price * fx.quote.rate).toPrecision(15));
   const status = btc.status === 'stale' || fx.status === 'stale' ? 'stale' : 'fresh';
-  const result = rate(price, source, status, btc.quote.asOf);
-  return { ...result, fxDate: result.price === null ? null : fx.quote.date };
+  const usdFiat = { pair: `USD/${code}`, rate: fx.quote.rate, source: fx.source, date: fx.quote.date };
+  const result = rate(price, `${btc.source}+${fx.source}`, status, btc.quote.asOf, [btcUsd, usdFiat]);
+  return result.price === null ? result : { ...result, fxDate: fx.quote.date };
 }
 
 export function createPriceFeed(providers, bullCurrencies, { clock = Date.now, warn = console.warn, initialFx } = {}) {
   const bullCodes = new Set(bullCurrencies);
   const bull = { source: 'bullbitcoin', quotes: new Map() };
-  const kraken = { source: 'kraken' };
-  const bitfinex = { source: 'bitfinex' };
+  const bitso = { source: 'bitso', quotes: new Map() };
+  const ripio = { source: 'ripio', quotes: new Map() };
+  const wazirx = { source: 'wazirx', quotes: new Map() };
+  // Each local exchange prices its own currencies directly.
+  const exchanges = [bitso, ripio, wazirx];
+  const kraken = { source: 'kraken', quotes: new Map() };
+  const bitfinex = { source: 'bitfinex', quotes: new Map() };
   const forex = {
     source: 'frankfurter',
     quotes: new Map(initialFx?.quotes),
-    codes: initialFx?.codes && new Set(initialFx.codes),
-    catalogComplete: initialFx?.catalogComplete,
+    codes: new Set(initialFx?.codes),
+    catalogComplete: initialFx?.catalogComplete ?? false,
   };
   const forexBackup = { source: 'currency-api', quotes: new Map(), raw: new Map() };
   let lastDivergence;
   let flaggedSource;
 
   function refreshSpot(state, load) {
-    return refresh(state, load, (quote) => {
-      state.latest = quote;
-      if (!state.quote || quote.asOf >= state.quote.asOf) state.quote = quote;
-    });
+    return refresh(state, load, (quote) => saveQuotes(state, new Map([['USD', quote]]), 'asOf'));
+  }
+
+  function refreshDirect(state, load) {
+    return refresh(state, load, (quotes) => saveQuotes(state, quotes, 'asOf'));
   }
 
   function backupIsCompatible(code, quote, now) {
@@ -156,27 +148,37 @@ export function createPriceFeed(providers, bullCurrencies, { clock = Date.now, w
     saveQuotes(forexBackup, accepted, 'publishedAt');
   }
 
+  function saveForex({ codes, quotes }) {
+    // A currency missing from a shortened catalog stays listed until its last rate expires.
+    const now = clock();
+    const retained = [...forex.codes].filter((code) =>
+      !codes.has(code) && now < (forex.quotes.get(code)?.publishedAt ?? -Infinity) + FX_MAX_AGE_MS);
+    forex.codes = new Set([...codes, ...retained]);
+    forex.catalogComplete = retained.length === 0;
+    for (const code of forex.quotes.keys()) {
+      if (!forex.codes.has(code)) forex.quotes.delete(code);
+    }
+    saveQuotes(forex, new Map([...quotes].filter(([code]) => forex.codes.has(code))), 'publishedAt');
+    validateBackup();
+    return { codes: forex.codes, quotes: forex.quotes, catalogComplete: forex.catalogComplete };
+  }
+
   return {
     refreshKraken: () => refreshSpot(kraken, providers.kraken),
     ...(providers.bitfinex && {
       refreshBitfinex: () => refreshSpot(bitfinex, providers.bitfinex),
     }),
-    refreshForex: () => refresh(forex, providers.forex, ({ codes, quotes }) => {
-      forex.codes = new Set([...(forex.codes ?? []), ...codes]);
-      forex.catalogComplete = codes.size === forex.codes.size;
-      saveQuotes(forex, new Map([...quotes].filter(([code]) => forex.codes.has(code))), 'publishedAt');
-      validateBackup();
-      return { codes: forex.codes, quotes: forex.quotes, catalogComplete: forex.catalogComplete };
-    }),
+    refreshForex: () => refresh(forex, providers.forex, saveForex),
     ...(providers.forexBackup && {
       refreshForexBackup: () => refresh(forexBackup, providers.forexBackup, (quotes) => {
         forexBackup.raw = quotes;
         validateBackup();
       }),
     }),
-    ...(providers.bull && {
-      refreshBull: () => refresh(bull, providers.bull, (quotes) => saveQuotes(bull, quotes, 'asOf')),
-    }),
+    ...(providers.bitso && { refreshBitso: () => refreshDirect(bitso, providers.bitso) }),
+    ...(providers.ripio && { refreshRipio: () => refreshDirect(ripio, providers.ripio) }),
+    ...(providers.wazirx && { refreshWazirx: () => refreshDirect(wazirx, providers.wazirx) }),
+    ...(providers.bull && { refreshBull: () => refreshDirect(bull, providers.bull) }),
     snapshot() {
       const now = clock();
       let expiresAt = Infinity;
@@ -191,10 +193,9 @@ export function createPriceFeed(providers, bullCurrencies, { clock = Date.now, w
         return 'fresh';
       }
 
-      const krakenCandidate = spotCandidate(kraken);
-      const bitfinexCandidate = spotCandidate(bitfinex);
-      const bullCandidate = currencyCandidate(bull, 'USD');
-      const candidates = [krakenCandidate, bullCandidate, bitfinexCandidate];
+      const krakenCandidate = candidate(kraken, 'USD');
+      const bitfinexCandidate = candidate(bitfinex, 'USD');
+      const candidates = [krakenCandidate, candidate(bull, 'USD'), bitfinexCandidate];
       const { fresh, diverged, outlier } = findSpotDivergence(candidates, now);
       if (outlier) {
         flaggedSource = outlier.source;
@@ -212,56 +213,53 @@ export function createPriceFeed(providers, bullCurrencies, { clock = Date.now, w
       }
       lastDivergence = divergence;
 
-      function eligible(candidate) {
-        return candidate.quote && candidate.source !== flaggedSource;
+      const selectBtc = (options) => selectQuote(options.filter(({ source }) => source !== flaggedSource),
+        statusAt, 'asOf', PRICE_FRESH_MS, PRICE_MAX_AGE_MS);
+      const btc = selectBtc(candidates);
+      const publicBtc = selectBtc([krakenCandidate, bitfinexCandidate]);
+
+      function fxRate(code) {
+        const options = [candidate(forex, code)];
+        const backup = candidate(forexBackup, code);
+        if (backup.quote && backupIsCompatible(code, backup.quote, now)) options.push(backup);
+        return selectQuote(options, statusAt, 'publishedAt', FX_FRESH_MS, FX_MAX_AGE_MS);
       }
 
-      const btc = selectQuote(
-        candidates.filter(eligible),
-        statusAt, 'asOf', PRICE_FRESH_MS, PRICE_MAX_AGE_MS,
-      );
-      const publicBtc = bullCodes.size > 0 ? selectQuote(
-        [krakenCandidate, bitfinexCandidate].filter(eligible), statusAt, 'asOf', PRICE_FRESH_MS, PRICE_MAX_AGE_MS,
-      ) : undefined;
-      const bullUsdFlagged = bullCandidate.quote && !eligible(bullCandidate);
-
-      function displayMarketRate(code, anchor) {
-        if (code === 'USD' || code === 'USD_US') return marketRate('USD', anchor);
-
-        const backup = currencyCandidate(forexBackup, code);
-        const fxCandidates = [currencyCandidate(forex, code)];
-        if (backup.quote && backupIsCompatible(code, backup.quote, now)) fxCandidates.push(backup);
-        const fx = selectQuote(fxCandidates, statusAt, 'publishedAt', FX_FRESH_MS, FX_MAX_AGE_MS);
-        return marketRate(code, anchor, fx);
+      function directRate(state, code) {
+        const quote = state.quotes.get(code);
+        if (!quote) return UNAVAILABLE;
+        const legs = (quote.legs ?? [{ pair: `BTC/${code}`, ...quote }])
+          .map(({ pair, price, asOf }) => leg(pair, price, state.source, asOf));
+        return rate(quote.price, state.source, statusAt(quote.asOf, PRICE_FRESH_MS, PRICE_MAX_AGE_MS), quote.asOf, legs);
       }
 
-      function displayRate(code, exchangePair) {
-        if (!exchangePair) return displayMarketRate(code, btc);
-        const quote = bullUsdFlagged && (code === 'USD' || code === 'USD_US') ? undefined : bull.quotes.get(code);
-        const status = statusAt(quote?.asOf, PRICE_FRESH_MS, PRICE_MAX_AGE_MS);
-        if (bull.healthy && status === 'fresh') return rate(quote.price, 'bullbitcoin', status, quote.asOf);
-        if (publicBtc) {
-          const fallback = displayMarketRate(code, publicBtc);
-          if (fallback.price !== null && (!bull.healthy || fallback.status === 'fresh' || status === 'unavailable')) {
-            return fallback;
-          }
-        }
-        return rate(quote?.price, 'bullbitcoin', status, quote?.asOf);
+      // Uses a direct BTC/fiat price while it is fresh, then whichever of the two prices is newer.
+      function prefer(direct, fallback) {
+        if (direct.status === 'fresh' || fallback.price === null) return direct;
+        if (direct.price === null) return fallback;
+        return Date.parse(fallback.asOf) > Date.parse(direct.asOf) ? fallback : direct;
       }
 
-      const fiatCodes = forex.codes ?? BOOTSTRAP_FIAT_CODES;
-      const codes = [...new Set(['USD', ...bullCodes, ...fiatCodes])].sort();
-      const rates = Object.fromEntries(codes.map((code) => {
+      // Configured pairs prefer Bull Bitcoin. Public prices prefer the currency's local exchange, then BTC/USD × FX.
+      function displayRate(code) {
         const exchangePair = bullCodes.has(code);
-        return [code, { ...displayRate(code, exchangePair), exchangePair }];
-      }));
+        let market = marketRate(code, exchangePair ? publicBtc : btc, USD_CODES.has(code) ? undefined : fxRate(code));
+        const exchange = exchanges.find((state) => state.quotes.has(code));
+        if (exchange) market = prefer(directRate(exchange, code), market);
+        if (!exchangePair) return market;
+        const bullUsdExcluded = flaggedSource === 'bullbitcoin' && USD_CODES.has(code);
+        return prefer(bullUsdExcluded ? UNAVAILABLE : directRate(bull, code), market);
+      }
+
+      const codes = [...new Set(['USD', ...bullCodes, ...forex.codes, ...exchanges.flatMap((state) => [...state.quotes.keys()])])].sort();
+      const rates = Object.fromEntries(codes.map((code) => [code, { ...displayRate(code), exchangePair: bullCodes.has(code) }]));
 
       return {
         expiresAt,
         body: {
           base: 'BTC',
           generatedAt: new Date(now).toISOString(),
-          coverage: forex.catalogComplete && Object.values(rates).every((quote) => quote.price !== null) ? 'complete' : 'partial',
+          coverage: forex.catalogComplete && Object.values(rates).every(({ price }) => price !== null) ? 'complete' : 'partial',
           rates,
         },
       };

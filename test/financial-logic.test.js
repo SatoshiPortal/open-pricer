@@ -197,5 +197,109 @@ test('an unrepresentable reciprocal yields an unavailable quote in both directio
   const { feed } = market({ primary: { EUR: Number.MIN_VALUE }, krakenPrice: 60_000 });
   await Promise.all([feed.refreshKraken(), feed.refreshForex()]);
   assertQuote(feed.snapshot().body.rates.EUR, null);
-  assert.equal(feed.snapshot().body.rates.EUR.fxDate, null);
+  assert.deepEqual(feed.snapshot().body.rates.EUR, {
+    price: null, satsPerUnit: null, source: null, status: 'unavailable', asOf: null, legs: null, exchangePair: false,
+  });
+});
+
+test('a configured pair keeps a fresh Bull Bitcoin price over an older public price', async () => {
+  const { feed, available, advance } = market({ configured: Object.keys(BOARD) });
+  await Promise.all(SOURCES.map((source) => feed[source]()));
+  advance(4 * 60_000);
+  available.refreshKraken = available.refreshBitfinex = false;
+  await Promise.allSettled([feed.refreshKraken(), feed.refreshBitfinex(), feed.refreshBull()]);
+  advance(60_000);
+  available.refreshBull = false;
+  await assert.rejects(feed.refreshBull());
+
+  const failed = feed.snapshot().body.rates;
+  assertQuote(failed.CAD, BOARD.CAD, 'bullbitcoin');
+  assertQuote(failed.USD_US, BOARD.USD_US, 'bullbitcoin');
+
+  advance(70_000);
+  const stale = feed.snapshot().body.rates;
+  assert.equal(stale.CAD.source, 'bullbitcoin');
+  assert.equal(stale.CAD.status, 'stale');
+
+  available.refreshKraken = true;
+  await feed.refreshKraken();
+  assertQuote(feed.snapshot().body.rates.CAD, 60_000 * PRIMARY_FX.CAD, 'kraken+frankfurter');
+});
+
+test('Bitso prices back up Bull Bitcoin and replace FX conversion for its currencies', async () => {
+  let now = START;
+  const up = { bull: true, bitso: true };
+  const fx = new Map(Object.entries({ ARS: 1617, COP: 3477 }).map(([code, rate]) => [code, { rate, date: '2026-12-01', publishedAt: Date.parse('2026-12-01') }]));
+  const feed = createPriceFeed({
+    kraken: async () => ({ price: 50_000, asOf: now }),
+    forex: async () => ({ codes: new Set(['USD', 'ARS', 'COP']), quotes: fx }),
+    bull: async () => {
+      if (!up.bull) throw new Error('offline');
+      return new Map([['ARS', { price: 87_500_000, asOf: now }]]);
+    },
+    bitso: async () => {
+      if (!up.bitso) throw new Error('offline');
+      return new Map([['ARS', { price: 87_400_000, asOf: now }], ['COP', { price: 175_500_000, asOf: now }]]);
+    },
+  }, ['ARS'], { clock: () => now });
+  const refreshAll = () => Promise.allSettled(['refreshKraken', 'refreshForex', 'refreshBull', 'refreshBitso'].map((name) => feed[name]()));
+
+  await refreshAll();
+  let rates = feed.snapshot().body.rates;
+  assertQuote(rates.ARS, 87_500_000, 'bullbitcoin');
+  assertQuote(rates.COP, 175_500_000, 'bitso');
+
+  up.bull = false;
+  now += 2 * 60_000;
+  await refreshAll();
+  assertQuote(feed.snapshot().body.rates.ARS, 87_400_000, 'bitso');
+
+  up.bitso = false;
+  now += 2 * 60_000;
+  await refreshAll();
+  rates = feed.snapshot().body.rates;
+  assertQuote(rates.ARS, 50_000 * 1617, 'kraken+frankfurter');
+  assertQuote(rates.COP, 50_000 * 3477, 'kraken+frankfurter');
+
+  up.bitso = true;
+  await refreshAll();
+  assertQuote(feed.snapshot().body.rates.ARS, 87_400_000, 'bitso');
+});
+
+test('Ripio prices BRL and WazirX prices INR, with BTC/USD × FX as their fallback', async () => {
+  let now = START;
+  let online = true;
+  const direct = (code, price) => async () => {
+    if (!online) throw new Error('offline');
+    const legs = [{ pair: 'BTC/USDT', price: 50_100, asOf: now }, { pair: `USDT/${code}`, price: price / 50_100, asOf: now }];
+    return new Map([[code, { price, asOf: now, legs }]]);
+  };
+  const feed = createPriceFeed({
+    kraken: async () => ({ price: 50_000, asOf: now }),
+    forex: async () => ({ codes: new Set(['USD', 'BRL', 'INR']), quotes: fxQuotes({ BRL: 5.59, INR: 92.8 }) }),
+    ripio: direct('BRL', 282_000),
+    wazirx: direct('INR', 5_150_000),
+  }, [], { clock: () => now });
+  const refreshAll = () => Promise.allSettled(['refreshKraken', 'refreshForex', 'refreshRipio', 'refreshWazirx'].map((name) => feed[name]()));
+
+  await refreshAll();
+  let rates = feed.snapshot().body.rates;
+  assertQuote(rates.BRL, 282_000, 'ripio');
+  assertQuote(rates.INR, 5_150_000, 'wazirx');
+  const asOf = new Date(START).toISOString();
+  assert.deepEqual(rates.INR.legs, [
+    { pair: 'BTC/USDT', rate: 50_100, source: 'wazirx', asOf },
+    { pair: 'USDT/INR', rate: 5_150_000 / 50_100, source: 'wazirx', asOf },
+  ]);
+
+  online = false;
+  now += 2 * 60_000;
+  await refreshAll();
+  rates = feed.snapshot().body.rates;
+  assertQuote(rates.BRL, 50_000 * 5.59, 'kraken+frankfurter');
+  assertQuote(rates.INR, 50_000 * 92.8, 'kraken+frankfurter');
+  assert.deepEqual(rates.INR.legs, [
+    { pair: 'BTC/USD', rate: 50_000, source: 'kraken', asOf: new Date(now).toISOString() },
+    { pair: 'USD/INR', rate: 92.8, source: 'frankfurter', date: '2026-12-01' },
+  ]);
 });
