@@ -1,0 +1,11 @@
+{
+  "name": "btc-exchange-rates",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node src/main.js",
+    "test": "node --test"
+  }
+}

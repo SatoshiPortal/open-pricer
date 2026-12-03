@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="API documentation for BTC Exchange Rates, a public BTC-to-fiat price snapshot for wallet balances.">
+  <title>BTC Exchange Rates · API documentation</title>
+  <link rel="stylesheet" href="/assets/docs.css">
+  <script src="/assets/docs.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="shell bar">
+      <a class="brand" href="/">BTC Exchange Rates</a>
+      <nav aria-label="Main navigation">
+        <a href="#reference">API reference</a>
+        <a href="#sources">Price sources</a>
+      </nav>
+    </div>
+  </header>
+  <main>
+    <section class="intro" aria-labelledby="headline">
+      <div class="shell intro-grid">
+        <div>
+          <h1 id="headline">BTC Exchange Rates API</h1>
+          <p class="lede">One public request returns a snapshot of Bitcoin prices across fiat currencies for wallet balances.</p>
+          <a class="endpoint" href="/v1/prices"><span>GET</span> /v1/prices</a>
+        </div>
+        <section class="console" aria-labelledby="console-title">
+          <div class="console-bar">
+            <h2 id="console-title">Try the API</h2>
+            <button type="button" id="fetch-prices">Fetch live prices</button>
+          </div>
+          <p id="request-status" class="console-status" role="status">Select Fetch live prices to see a response.</p>
+          <pre id="live-result" tabindex="0" aria-label="Live API response"><code>GET /v1/prices
+Accept: application/json</code></pre>
+        </section>
+      </div>
+    </section>
+
+    <div class="shell content-grid">
+      <aside aria-label="On this page">
+        <nav class="contents" aria-label="Documentation sections">
+          <a href="#reference">Request and response</a>
+          <a href="#sources">How prices are selected</a>
+          <a href="#caching">Freshness and caching</a>
+        </nav>
+      </aside>
+      <div class="docs">
+        <section id="reference">
+          <h2>Request and response</h2>
+          <p>Send <code>GET /v1/prices</code> with no parameters or API key. Each rate gives fiat units per BTC and sats per one fiat unit. Select the currency you need by its key in <code>rates</code>.</p>
+          <div class="example">
+            <div class="example-bar"><span>Example command</span><button type="button" id="copy-curl" hidden>Copy</button></div>
+            <pre tabindex="0"><code id="curl-command">curl --compressed 'https://YOUR_API_HOST/v1/prices'</code></pre>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <caption>Response fields</caption>
+              <thead><tr><th scope="col">Field</th><th scope="col">Meaning</th></tr></thead>
+              <tbody>
+                <tr><th scope="row">base</th><td>Always <code>BTC</code>.</td></tr>
+                <tr><th scope="row">generatedAt</th><td>When the service built the snapshot, in UTC.</td></tr>
+                <tr><th scope="row">coverage</th><td><code>complete</code> when the fiat catalog contains all previously seen currencies and every known rate has a price. Otherwise <code>partial</code>.</td></tr>
+                <tr><th scope="row">rates</th><td>Prices keyed by quote currency. Each entry includes <code>source</code>, <code>status</code>, and <code>asOf</code>. FX-derived entries also include <code>fxDate</code>.</td></tr>
+                <tr><th scope="row">price</th><td>Fiat units per BTC. For USD, <code>62500</code> means $62,500 per BTC.</td></tr>
+                <tr><th scope="row">satsPerUnit</th><td>Sats per one fiat unit, calculated as <code>100000000 / price</code>. A USD price of $62,500 per BTC gives 1,600 sats per dollar.</td></tr>
+                <tr><th scope="row">exchangePair</th><td><code>true</code> for a configured Bull Bitcoin exchange pair. The flag stays true during fallback and while the price is unavailable.</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p>HTTP <code>200</code> means at least one price is usable. HTTP <code>503</code> uses the same response shape when all prices are unavailable.</p>
+        </section>
+
+        <section id="sources">
+          <h2>How prices are selected</h2>
+          <dl class="rules">
+            <div><dt>Bull Bitcoin pairs</dt><dd>Configured pairs prefer API-Pricer’s index price. When the service needs a public fallback for a pair, wallet displays use Kraken BTC/USD or Bitfinex BTC/USD with fiat conversion where required. API-Pricer still supplies exchange buy and sell quotes.</dd></div>
+            <div><dt>Other fiat pairs</dt><dd>The service multiplies BTC/USD by the USD-to-fiat rate. It tries Kraken, the Bull Bitcoin BTC/USD index, then Bitfinex. The FX conversion uses Frankfurter first and checks Currency API against a recent Frankfurter reference before using it as backup.</dd></div>
+            <div><dt>Market observations</dt><dd>The service keeps the latest Aquanow and Coinbase observations for BTC/USD, BTC/CAD, and BTC/EUR in memory for internal use.</dd></div>
+          </dl>
+          <p>A source such as <code>kraken+frankfurter</code> identifies both inputs. <code>asOf</code> timestamps the BTC price and <code>fxDate</code> identifies the date of the fiat rate.</p>
+        </section>
+
+        <section id="caching">
+          <h2>Freshness and caching</h2>
+          <p>Market prices refresh once a minute. Fiat rates refresh hourly. If no fresh source is available, the service can use the latest unexpired cached quote.</p>
+          <p>Saved FX references survive a service restart and keep their original publication dates. If the service starts without a recent FX reference, it can return direct prices while FX-derived entries are unavailable.</p>
+          <ul>
+            <li>BTC quotes become <code>stale</code> at 2 minutes and <code>unavailable</code> at 15 minutes.</li>
+            <li>FX rates become <code>stale</code> at 4 days and <code>unavailable</code> at 7 days from the published UTC date.</li>
+            <li>An unavailable rate has <code>price</code> and <code>satsPerUnit</code> set to <code>null</code>. Use <code>status</code> to tell when a displayed value is stale.</li>
+          </ul>
+          <p>Responses support gzip. Send a previous <code>ETag</code> as <code>If-None-Match</code> to receive <code>304</code> when the snapshot is current. Shared caches can reuse successful responses for up to 15 seconds.</p>
+        </section>
+      </div>
+    </div>
+  </main>
+  <footer class="shell footer"><a class="brand" href="/">BTC Exchange Rates</a><a href="/v1/prices">Open JSON endpoint</a></footer>
+</body>
+</html>

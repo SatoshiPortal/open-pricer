@@ -1,0 +1,27 @@
+[Unit]
+Description=BTC Exchange Rates API
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=btc-exchange-rates
+Group=btc-exchange-rates
+WorkingDirectory=/opt/btc-exchange-rates
+Environment=HOST=127.0.0.1
+Environment=PORT=8080
+Environment=NODE_ENV=production
+Environment=BULL_FIAT_CURRENCIES=ARS,AUD,CAD,COP,CRC,EUR,MXN,USD,USD_US
+Environment=FX_STATE_FILE=/var/lib/btc-exchange-rates/fx-primary.json
+EnvironmentFile=-/etc/btc-exchange-rates.env
+ExecStart=/usr/bin/node /opt/btc-exchange-rates/src/main.js
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+StateDirectory=btc-exchange-rates
+StateDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target
